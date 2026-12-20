@@ -16,8 +16,9 @@ ICON_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__
 TOOLBAR_PARAM = "User parameter:BaseApp/Workbench/Global/Toolbar"
 TOOLBAR_GROUP = "kifetch"
 TOOLBAR_NAME = "kifetch"
-COMMANDS = ["Kifetch_Import", "Kifetch_Reload", "Kifetch_RepairLinks"]
-TOOLBAR_VERSION = 2
+COMMANDS = ["Kifetch_Import", "Kifetch_Reload"]
+RETIRED_COMMANDS = ["Kifetch_RepairLinks"]
+TOOLBAR_VERSION = 3
 
 
 def _icon(name):
@@ -218,7 +219,8 @@ class ReloadCommand(object):
         return {
             "Pixmap": _icon("kifetch_reload.svg"),
             "MenuText": "Reload KiCad Board",
-            "ToolTip": "Reload the selected KiCad boards from their .kicad_pcb files. "
+            "ToolTip": "Reload the selected KiCad boards from their .kicad_pcb files, "
+                       "and fix broken links to boards in the open documents. "
                        "A board selected inside an assembly is reloaded in its own document. "
                        "With nothing selected, every board in the document is reloaded. "
                        "In an assembly with no boards of its own, every board it links to is reloaded.",
@@ -229,6 +231,16 @@ class ReloadCommand(object):
 
     def Activated(self):
         doc = FreeCAD.ActiveDocument
+        # Fix broken links first, so the boards behind them can be found below.
+        repaired, unclear = [], []
+        try:
+            repaired, unclear = board.repair_links()
+        except Exception as err:
+            FreeCAD.Console.PrintWarning("kifetch: could not check for broken links: {}\n".format(err))
+        for _link, text in repaired:
+            FreeCAD.Console.PrintMessage("kifetch: repaired link {}\n".format(text))
+        for _link, text in unclear:
+            FreeCAD.Console.PrintWarning("kifetch: broken link left alone, {}\n".format(text))
         targets = []
         for selected in FreeCADGui.Selection.getSelection():
             found = board.board_for(selected)
@@ -238,6 +250,9 @@ class ReloadCommand(object):
             targets = board.boards_in(doc)
         if not targets:
             targets = board.linked_boards(doc)
+        if not targets and repaired:
+            _status(self._summary([], repaired, unclear, doc, []))
+            return
         if not targets:
             QtWidgets.QMessageBox.information(
                 _main_window(),
@@ -258,58 +273,32 @@ class ReloadCommand(object):
                     done.append(target.Label)
                 except Exception as err:
                     errors.append("{}: {}".format(target.Label, err))
-        if done:
-            text = "Reloaded {}.".format(", ".join("'{}'".format(label) for label in done))
-            others = sorted(set(t.Document.Label for t in targets if t.Document is not doc))
-            if others:
-                text += " Save {} to keep the change.".format(", ".join(others))
-            _status(text)
+        if done or repaired:
+            _status(self._summary(done, repaired, unclear, doc, targets))
         if errors:
             _show_error("Reload KiCad Board", "\n\n".join(errors))
 
 
-class RepairLinksCommand(object):
-    def GetResources(self):
-        return {
-            "Pixmap": _icon("kifetch_repair.svg"),
-            "MenuText": "Repair Board Links",
-            "ToolTip": "Fix broken links to KiCad boards in every open document. "
-                       "A link breaks when the board it pointed at was deleted and imported again.",
-        }
-
-    def IsActive(self):
-        return FreeCAD.ActiveDocument is not None
-
-    def Activated(self):
-        try:
-            with _Busy("Repairing board links..."):
-                repaired, skipped = board.repair_links()
-        except Exception as err:
-            _show_error("Repair Board Links", err)
-            return
-        lines = []
+    @staticmethod
+    def _summary(done, repaired, unclear, doc, targets):
+        parts = []
+        if done:
+            parts.append("Reloaded {}.".format(", ".join("'{}'".format(label) for label in done)))
         if repaired:
-            docs = sorted(set(link.Document.Label for link, _text in repaired))
-            lines.append("Repaired {} link{}:".format(len(repaired), "" if len(repaired) == 1 else "s"))
-            lines.extend("  " + text for _link, text in repaired)
-            lines.append("")
-            lines.append("Save these documents to keep the repair: {}".format(", ".join(docs)))
-        if skipped:
-            if lines:
-                lines.append("")
-            lines.append("Left alone, because the board could not be worked out:")
-            lines.extend("  " + text for _link, text in skipped)
-        if not lines:
-            lines.append("No broken links were found in the open documents.")
-        for line in lines:
-            FreeCAD.Console.PrintMessage("kifetch: {}\n".format(line))
-        QtWidgets.QMessageBox.information(_main_window(), "Repair Board Links", "\n".join(lines))
+            parts.append("Repaired {} broken board link{}.".format(len(repaired), "" if len(repaired) == 1 else "s"))
+        if unclear:
+            parts.append("{} broken link{} left alone, see the report view.".format(
+                len(unclear), " was" if len(unclear) == 1 else "s were"))
+        changed = set(t.Document.Label for t in targets if t.Document is not doc)
+        changed.update(link.Document.Label for link, _text in repaired if link.Document is not doc)
+        if changed:
+            parts.append("Also save: {}.".format(", ".join(sorted(changed))))
+        return " ".join(parts)
 
 
 def register():
     FreeCADGui.addCommand("Kifetch_Import", ImportCommand())
     FreeCADGui.addCommand("Kifetch_Reload", ReloadCommand())
-    FreeCADGui.addCommand("Kifetch_RepairLinks", RepairLinksCommand())
 
 
 def ensure_toolbar():
@@ -330,6 +319,9 @@ def ensure_toolbar():
                 for command in COMMANDS:
                     if not group.GetString(command, ""):
                         group.SetString(command, "FreeCAD")
+                for command in RETIRED_COMMANDS:
+                    if group.GetString(command, ""):
+                        group.RemString(command)
             p.SetInt("ToolbarVersion", TOOLBAR_VERSION)
         return
     group = toolbars.GetGroup(TOOLBAR_GROUP)

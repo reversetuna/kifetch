@@ -24,7 +24,7 @@ To install by hand instead, clone this repository into the `Mod` folder inside t
 
 ## Use
 
-The addon adds a kifetch toolbar with three buttons. The toolbar is shown in every workbench.
+The addon adds a kifetch toolbar with two buttons. The toolbar is shown in every workbench.
 
 **Import KiCad Board** asks for a `.kicad_pcb` file, then shows the import options. The options are remembered for the next import.
 
@@ -39,7 +39,7 @@ The addon adds a kifetch toolbar with three buttons. The toolbar is shown in eve
 - Save the board in KiCad first. The reload reads the file on disk.
 - A reload is one undo step.
 
-**Repair Board Links** fixes links that are already broken. A link breaks when the object it pointed at was deleted and the board was imported again under a new name. Open the assembly, click the button, and every broken link whose document now holds exactly one board is pointed at that board. The link keeps its placement. Save the assembly afterwards.
+Reload also repairs broken links to boards. A link breaks when the object it pointed at was deleted and the board was imported again under a new name. On every click, each broken link in the open documents whose document now holds exactly one board is pointed at that board. The link keeps its placement. The status bar says how many links were repaired and which documents to save.
 
 ## Links From Assemblies
 

@@ -2,7 +2,7 @@
 <package format="1" xmlns="https://wiki.freecad.org/Package_Metadata">
   <name>kifetch</name>
   <description>Import a KiCad board with colors, then reload it from the .kicad_pcb file with one click.</description>
-  <version>0.2.0</version>
+  <version>0.3.0</version>
   <date>2026-12-20</date>
   <maintainer>reversetuna</maintainer>
   <license file="LICENSE">MIT</license>

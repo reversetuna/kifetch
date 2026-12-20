@@ -319,16 +319,22 @@ def run_links():
     bdoc.save()
     open_doc = FreeCAD.openDocument(os.path.join(work, "open_assembly.FCStd"))
     open_link = open_doc.getObject("BoardLink")
-    check(open_link.LinkedObject is None, "the link is broken before the repair")
-    repaired, skipped = board.repair_links()
-    check(len(repaired) == 1 and not skipped, "repair finds the broken link")
-    check(open_link.LinkedObject is fresh and open_link.isValid(), "the repaired link points at the board")
+    check(open_link.LinkedObject is None, "the link is broken before the reload")
+    stamp = fresh.LastReload
+    fresh.LastReload = ""
+    FreeCAD.setActiveDocument(open_doc.Name)
+    FreeCADGui.setActiveDocument(open_doc.Name)
+    FreeCADGui.Selection.clearSelection()
+    FreeCADGui.runCommand("Kifetch_Reload")
+    check(open_link.LinkedObject is fresh and open_link.isValid(), "the reload button repairs the broken link")
+    check(bool(fresh.LastReload) and bool(stamp), "the same click reloads the board behind the repaired link")
     check(open_link.Placement.isSame(placement, 1e-6), "the repaired link keeps its placement")
     repaired, skipped = board.repair_links()
     check(not repaired and not skipped, "a second repair finds nothing to do")
 
     group = FreeCAD.ParamGet(commands.TOOLBAR_PARAM + "/" + commands.TOOLBAR_GROUP)
-    check(all(group.GetString(c, "") for c in commands.COMMANDS), "the toolbar has all three buttons")
+    check(all(group.GetString(c, "") for c in commands.COMMANDS), "the toolbar has both buttons")
+    check(not group.GetString("Kifetch_RepairLinks", "") and "Kifetch_RepairLinks" not in FreeCADGui.listCommands(), "the separate repair button is gone")
     close_all()
     shutil.rmtree(work, ignore_errors=True)
 
