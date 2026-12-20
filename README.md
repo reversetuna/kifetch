@@ -24,16 +24,28 @@ To install by hand instead, clone this repository into the `Mod` folder inside t
 
 ## Use
 
-The addon adds a kifetch toolbar with two buttons. The toolbar is shown in every workbench.
+The addon adds a kifetch toolbar with three buttons. The toolbar is shown in every workbench.
 
 **Import KiCad Board** asks for a `.kicad_pcb` file, then shows the import options. The options are remembered for the next import.
 
+- If the document already has this board, the board is reloaded. Importing the same file twice never adds a second copy.
+- To take over from an older import, for example one made with another tool, select the old object first and leave "Replace the selected object" ticked. The new board gets the old object's name, placement, and place in the tree, and the old object is deleted. Because the name stays the same, links from assemblies keep working, including assemblies in documents that are closed.
+
 **Reload KiCad Board** exports the board from KiCad again and updates the object in place.
 
-- With one or more boards selected, only those boards are reloaded.
+- With one or more boards selected, only those boards are reloaded. A board selected inside an assembly is reloaded in its own document.
 - With nothing selected, every board in the document is reloaded.
+- In an assembly that has no boards of its own, every board it links to is reloaded, including boards inside sub assemblies in other documents. Save those documents afterwards.
 - Save the board in KiCad first. The reload reads the file on disk.
 - A reload is one undo step.
+
+**Repair Board Links** fixes links that are already broken. A link breaks when the object it pointed at was deleted and the board was imported again under a new name. Open the assembly, click the button, and every broken link whose document now holds exactly one board is pointed at that board. The link keeps its placement. Save the assembly afterwards.
+
+## Links From Assemblies
+
+A link in FreeCAD points at an object by its name inside a document. Reloading keeps the name, so links survive a reload. Deleting a board and importing it again gives the new object a different name, such as `Board001`, and every link to the old name breaks.
+
+So, to update a board, use Reload KiCad Board. To switch a board over from another import tool, use Import KiCad Board with the old object selected. Do not delete and import again.
 
 ## Import Options
 

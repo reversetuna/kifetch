@@ -16,7 +16,8 @@ ICON_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__
 TOOLBAR_PARAM = "User parameter:BaseApp/Workbench/Global/Toolbar"
 TOOLBAR_GROUP = "kifetch"
 TOOLBAR_NAME = "kifetch"
-COMMANDS = ["Kifetch_Import", "Kifetch_Reload"]
+COMMANDS = ["Kifetch_Import", "Kifetch_Reload", "Kifetch_RepairLinks"]
+TOOLBAR_VERSION = 2
 
 
 def _icon(name):
@@ -81,11 +82,24 @@ class _Busy(object):
 class ImportOptionsDialog(QtWidgets.QDialog):
     """Options for a new board import. Choices are remembered for next time."""
 
-    def __init__(self, board_file, options, known_flags, parent=None):
+    def __init__(self, board_file, options, known_flags, parent=None, replace_label=None, note=None):
         super(ImportOptionsDialog, self).__init__(parent)
         self.setWindowTitle("Import KiCad Board")
         layout = QtWidgets.QVBoxLayout(self)
         layout.addWidget(QtWidgets.QLabel(os.path.basename(board_file)))
+        if note:
+            layout.addWidget(QtWidgets.QLabel(note))
+
+        self.replace = None
+        if replace_label:
+            self.replace = QtWidgets.QCheckBox("Replace the selected object: {}".format(replace_label))
+            self.replace.setToolTip(
+                "The new board takes over from the selected object. It gets the same name,\n"
+                "placement, and place in the tree, and links to the old object keep working.\n"
+                "The selected object and everything inside it are deleted."
+            )
+            self.replace.setChecked(True)
+            layout.addWidget(self.replace)
 
         self.separate = QtWidgets.QCheckBox("Keep each component as a separate object")
         self.separate.setToolTip(
@@ -124,6 +138,9 @@ class ImportOptionsDialog(QtWidgets.QDialog):
         result["Mode"] = board.MODE_COMPONENTS if self.separate.isChecked() else board.MODE_MERGED
         return result
 
+    def replace_selected(self):
+        return self.replace is not None and self.replace.isChecked()
+
 
 class ImportCommand(object):
     def GetResources(self):
@@ -156,20 +173,40 @@ class ImportCommand(object):
         except kicad_cli.KiCadCliError as err:
             _show_error("Import KiCad Board", err)
             return
-        dialog = ImportOptionsDialog(path, board.default_options(), known, _main_window())
+        existing = board.board_for_file(doc, path) if doc is not None else None
+        selected = None
+        if doc is not None and existing is None:
+            picked = [o for o in FreeCADGui.Selection.getSelection(doc.Name) if o.Document is doc]
+            if len(picked) == 1:
+                selected = board.board_for(picked[0])
+                if selected is None or selected.Document is not doc:
+                    selected = picked[0]
+        note = None
+        if existing is not None:
+            note = "This board is already in the document. It will be reloaded, not added again."
+        dialog = ImportOptionsDialog(
+            path, board.default_options(), known, _main_window(),
+            replace_label=selected.Label if selected is not None else None, note=note,
+        )
         if not dialog.exec_():
             return
         options = dialog.options()
         board.save_default_options(options)
         if doc is None:
             doc = FreeCAD.newDocument()
+        replace = selected if dialog.replace_selected() else None
         try:
             with _Busy("Exporting the board from KiCad..."):
-                obj = board.import_board(doc, path, options, cli)
+                obj = board.import_board(doc, path, options, cli, replace=replace)
         except Exception as err:
             _show_error("Import KiCad Board", err)
             return
-        _status("Imported '{}'.".format(obj.Label))
+        if existing is not None:
+            _status("'{}' was already in this document, so it was reloaded.".format(obj.Label))
+        elif replace is not None:
+            _status("Imported '{}' in place of the selected object.".format(obj.Label))
+        else:
+            _status("Imported '{}'.".format(obj.Label))
         try:
             FreeCADGui.SendMsgToActiveView("ViewFit")
         except Exception:
@@ -182,7 +219,9 @@ class ReloadCommand(object):
             "Pixmap": _icon("kifetch_reload.svg"),
             "MenuText": "Reload KiCad Board",
             "ToolTip": "Reload the selected KiCad boards from their .kicad_pcb files. "
-                       "With nothing selected, every board in the document is reloaded.",
+                       "A board selected inside an assembly is reloaded in its own document. "
+                       "With nothing selected, every board in the document is reloaded. "
+                       "In an assembly with no boards of its own, every board it links to is reloaded.",
         }
 
     def IsActive(self):
@@ -198,10 +237,13 @@ class ReloadCommand(object):
         if not targets:
             targets = board.boards_in(doc)
         if not targets:
+            targets = board.linked_boards(doc)
+        if not targets:
             QtWidgets.QMessageBox.information(
                 _main_window(),
                 "Reload KiCad Board",
-                "This document has no boards that were imported with Import KiCad Board.",
+                "This document has no boards that were imported with Import KiCad Board, "
+                "and it does not link to any.",
             )
             return
         cli = _ensure_cli()
@@ -217,14 +259,57 @@ class ReloadCommand(object):
                 except Exception as err:
                     errors.append("{}: {}".format(target.Label, err))
         if done:
-            _status("Reloaded {}.".format(", ".join("'{}'".format(label) for label in done)))
+            text = "Reloaded {}.".format(", ".join("'{}'".format(label) for label in done))
+            others = sorted(set(t.Document.Label for t in targets if t.Document is not doc))
+            if others:
+                text += " Save {} to keep the change.".format(", ".join(others))
+            _status(text)
         if errors:
             _show_error("Reload KiCad Board", "\n\n".join(errors))
+
+
+class RepairLinksCommand(object):
+    def GetResources(self):
+        return {
+            "Pixmap": _icon("kifetch_repair.svg"),
+            "MenuText": "Repair Board Links",
+            "ToolTip": "Fix broken links to KiCad boards in every open document. "
+                       "A link breaks when the board it pointed at was deleted and imported again.",
+        }
+
+    def IsActive(self):
+        return FreeCAD.ActiveDocument is not None
+
+    def Activated(self):
+        try:
+            with _Busy("Repairing board links..."):
+                repaired, skipped = board.repair_links()
+        except Exception as err:
+            _show_error("Repair Board Links", err)
+            return
+        lines = []
+        if repaired:
+            docs = sorted(set(link.Document.Label for link, _text in repaired))
+            lines.append("Repaired {} link{}:".format(len(repaired), "" if len(repaired) == 1 else "s"))
+            lines.extend("  " + text for _link, text in repaired)
+            lines.append("")
+            lines.append("Save these documents to keep the repair: {}".format(", ".join(docs)))
+        if skipped:
+            if lines:
+                lines.append("")
+            lines.append("Left alone, because the board could not be worked out:")
+            lines.extend("  " + text for _link, text in skipped)
+        if not lines:
+            lines.append("No broken links were found in the open documents.")
+        for line in lines:
+            FreeCAD.Console.PrintMessage("kifetch: {}\n".format(line))
+        QtWidgets.QMessageBox.information(_main_window(), "Repair Board Links", "\n".join(lines))
 
 
 def register():
     FreeCADGui.addCommand("Kifetch_Import", ImportCommand())
     FreeCADGui.addCommand("Kifetch_Reload", ReloadCommand())
+    FreeCADGui.addCommand("Kifetch_RepairLinks", RepairLinksCommand())
 
 
 def ensure_toolbar():
@@ -235,14 +320,25 @@ def ensure_toolbar():
     """
     p = board.params()
     _migrate_old_name(p)
+    toolbars = FreeCAD.ParamGet(TOOLBAR_PARAM)
     if p.GetBool("ToolbarCreated", False):
+        # Buttons added in a later version go onto the toolbar once, if the
+        # user still has the toolbar.
+        if p.GetInt("ToolbarVersion", 1) < TOOLBAR_VERSION:
+            if toolbars.HasGroup(TOOLBAR_GROUP):
+                group = toolbars.GetGroup(TOOLBAR_GROUP)
+                for command in COMMANDS:
+                    if not group.GetString(command, ""):
+                        group.SetString(command, "FreeCAD")
+            p.SetInt("ToolbarVersion", TOOLBAR_VERSION)
         return
-    group = FreeCAD.ParamGet(TOOLBAR_PARAM + "/" + TOOLBAR_GROUP)
+    group = toolbars.GetGroup(TOOLBAR_GROUP)
     group.SetString("Name", TOOLBAR_NAME)
     group.SetBool("Active", True)
     for command in COMMANDS:
         group.SetString(command, "FreeCAD")
     p.SetBool("ToolbarCreated", True)
+    p.SetInt("ToolbarVersion", TOOLBAR_VERSION)
 
 
 def _migrate_old_name(p):

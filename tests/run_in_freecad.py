@@ -137,7 +137,9 @@ def run():
     check(os.path.samefile(merged.BoardFile, pcb), "relative path is used when the absolute path is gone")
 
     # Separate components.
-    parts = board.import_board(doc, pcb, {"Mode": board.MODE_COMPONENTS}, cli)
+    shutil.copytree(os.path.join(HERE, "sample"), os.path.join(work, "pcb2"))
+    pcb2 = os.path.join(work, "pcb2", "sample.kicad_pcb")
+    parts = board.import_board(doc, pcb2, {"Mode": board.MODE_COMPONENTS}, cli)
     parts_name = parts.Name
     check(parts.TypeId == "App::Part", "components board is an App::Part")
     solids = [doc.getObject(n) for n in parts.ImportedObjects]
@@ -196,9 +198,145 @@ def run():
     shutil.rmtree(work, ignore_errors=True)
 
 
+def close_all():
+    for name in list(FreeCAD.listDocuments().keys()):
+        FreeCAD.closeDocument(name)
+
+
+def run_links():
+    """Links from assemblies in other documents keep working."""
+    import Part
+    from kifetch import board, commands
+
+    close_all()
+    work = tempfile.mkdtemp(prefix="kifetch_test_links_")
+    shutil.copytree(os.path.join(HERE, "sample"), os.path.join(work, "pcb"))
+    pcb = os.path.join(work, "pcb", "sample.kicad_pcb")
+    cli = board.find_cli()
+    placement = FreeCAD.Placement(FreeCAD.Vector(5, 6, 7), FreeCAD.Rotation(FreeCAD.Vector(0, 0, 1), 45))
+
+    def assembly_with_link(file_name, target, link_name="BoardLink"):
+        doc = FreeCAD.newDocument(os.path.splitext(file_name)[0])
+        doc.saveAs(os.path.join(work, file_name))
+        assembly = doc.addObject("Assembly::AssemblyObject", "Assembly")
+        link = assembly.newObject("App::Link", link_name)
+        link.LinkedObject = target
+        link.Placement = placement
+        doc.recompute()
+        doc.save()
+        return doc, link
+
+    # A board document that still holds an import from another tool: a
+    # container with the board inside, linked from two assemblies.
+    bdoc = FreeCAD.newDocument("ring")
+    bdoc.saveAs(os.path.join(work, "ring.FCStd"))
+    old = bdoc.addObject("App::Part", "Board_5df5")
+    inner = bdoc.addObject("App::Part", "Board_Geoms_5df5")
+    solid = bdoc.addObject("Part::Feature", "Pcb_5df5")
+    solid.Shape = Part.makeBox(30, 20, 1.6)
+    inner.addObject(solid)
+    old.addObject(inner)
+    holder = bdoc.addObject("App::DocumentObjectGroup", "Holder")
+    holder.addObject(old)
+    bdoc.recompute()
+    bdoc.save()
+    open_doc, open_link = assembly_with_link("open_assembly.FCStd", old)
+    closed_doc, _link = assembly_with_link("closed_assembly.FCStd", old)
+    closed_file = closed_doc.FileName
+    FreeCAD.closeDocument(closed_doc.Name)
+
+    # Import with the old object selected: the board takes over from it.
+    FreeCAD.setActiveDocument(bdoc.Name)
+    new = board.import_board(bdoc, pcb, {"Mode": board.MODE_MERGED}, cli, replace=old)
+    check(new.Name == "Board_5df5" and board.is_board(new), "the new board takes the old object's name")
+    check(bdoc.getObject("Pcb_5df5") is None and bdoc.getObject("Board_Geoms_5df5") is None, "the old import is removed")
+    check(sorted(o.Name for o in bdoc.Objects) == ["Board_5df5", "Holder"], "nothing is left behind from the old import")
+    check(new in holder.Group, "the new board sits in the same group as the old one")
+    check(open_link.LinkedObject is new and open_link.isValid(), "a link from an open assembly points at the new board")
+    check(open_link.Placement.isSame(placement, 1e-6), "that link keeps its placement")
+    bdoc.save()
+    open_doc.save()
+    closed_doc = FreeCAD.openDocument(closed_file)
+    closed_link = closed_doc.getObject("BoardLink")
+    check(closed_link.LinkedObject is new and closed_link.isValid(), "a link from an assembly that was closed still works")
+
+    # Importing the same file again reloads the board. It does not add a copy.
+    count = len(bdoc.Objects)
+    again = board.import_board(bdoc, pcb, {"Mode": board.MODE_MERGED, "IncludeTracks": True}, cli)
+    check(again is new and len(bdoc.Objects) == count, "importing the same board again reloads it in place")
+    check(new.IncludeTracks is True, "the second import applies its options")
+    swapped = board.import_board(bdoc, pcb, {"Mode": board.MODE_COMPONENTS}, cli)
+    check(swapped.Name == "Board_5df5" and swapped.TypeId == "App::Part", "changing to separate components keeps the name")
+    check(open_link.LinkedObject is swapped and closed_link.LinkedObject is swapped, "links follow the change of mode")
+    new = board.import_board(bdoc, pcb, {"Mode": board.MODE_MERGED}, cli)
+    check(new.Name == "Board_5df5" and open_link.LinkedObject is new, "changing back keeps the name and the links")
+
+    # Reload from inside the assembly, with the linked board selected.
+    with open(pcb) as handle:
+        text = handle.read()
+    with open(pcb, "w") as handle:
+        handle.write(text.replace("(end 130 120)", "(end 150 120)"))
+    FreeCAD.setActiveDocument(open_doc.Name)
+    FreeCADGui.setActiveDocument(open_doc.Name)
+    FreeCADGui.Selection.clearSelection()
+    FreeCADGui.Selection.addSelection(open_link)
+    FreeCADGui.runCommand("Kifetch_Reload")
+    open_doc.recompute()
+    local = new.Shape.copy()
+    local.Placement = FreeCAD.Placement()
+    check(abs(local.BoundBox.XLength - 50) < 0.5, "reload works from a board selected in an assembly")
+    check(open_link.LinkedObject is new and open_link.isValid(), "the assembly link is intact after that reload")
+    check(FreeCAD.ActiveDocument is open_doc, "the assembly is still the active document")
+
+    # Reload from a top level assembly with nothing selected: every board it
+    # links to is reloaded, also through a sub assembly in another document.
+    top_doc, _top_link = assembly_with_link("top_assembly.FCStd", open_doc.getObject("Assembly"), "SubAssembly")
+    check(board.linked_boards(top_doc) == [new], "a top level assembly finds the board through a sub assembly")
+    with open(pcb, "w") as handle:
+        handle.write(text.replace("(end 130 120)", "(end 155 120)"))
+    FreeCAD.setActiveDocument(top_doc.Name)
+    FreeCADGui.setActiveDocument(top_doc.Name)
+    FreeCADGui.Selection.clearSelection()
+    FreeCADGui.runCommand("Kifetch_Reload")
+    local = new.Shape.copy()
+    local.Placement = FreeCAD.Placement()
+    check(abs(local.BoundBox.XLength - 55) < 0.5, "reload with nothing selected in a top level assembly reloads linked boards")
+    check(open_link.LinkedObject is new and open_link.isValid(), "links are intact after that reload")
+    top_doc.save()
+    FreeCAD.closeDocument(top_doc.Name)
+
+    # A link that is already broken: the board was deleted and imported again
+    # under a new name while the assembly was closed.
+    for doc in (bdoc, open_doc, closed_doc):
+        doc.save()
+    FreeCAD.closeDocument(open_doc.Name)
+    FreeCAD.closeDocument(closed_doc.Name)
+    bdoc.removeObject(new.Name)
+    bdoc.addObject("Part::Feature", "Placeholder")  # takes the name "Board"'s place in line
+    fresh = board.import_board(bdoc, pcb, {"Mode": board.MODE_MERGED}, cli)
+    bdoc.removeObject("Placeholder")
+    check(fresh.Name != "Board_5df5", "set up a board with a different name ({})".format(fresh.Name))
+    bdoc.save()
+    open_doc = FreeCAD.openDocument(os.path.join(work, "open_assembly.FCStd"))
+    open_link = open_doc.getObject("BoardLink")
+    check(open_link.LinkedObject is None, "the link is broken before the repair")
+    repaired, skipped = board.repair_links()
+    check(len(repaired) == 1 and not skipped, "repair finds the broken link")
+    check(open_link.LinkedObject is fresh and open_link.isValid(), "the repaired link points at the board")
+    check(open_link.Placement.isSame(placement, 1e-6), "the repaired link keeps its placement")
+    repaired, skipped = board.repair_links()
+    check(not repaired and not skipped, "a second repair finds nothing to do")
+
+    group = FreeCAD.ParamGet(commands.TOOLBAR_PARAM + "/" + commands.TOOLBAR_GROUP)
+    check(all(group.GetString(c, "") for c in commands.COMMANDS), "the toolbar has all three buttons")
+    close_all()
+    shutil.rmtree(work, ignore_errors=True)
+
+
 code = 0
 try:
     run()
+    run_links()
     log("PASSED")
 except Exception:
     log(traceback.format_exc())
